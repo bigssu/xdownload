@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "Xdownload2",
+  "description": "Open a page or link in Xdownload2 from the browser context menu.",
+  "version": "2.1.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmiTkzZdjAA/2/Ymv60aNPN3Q8Hsb+GxK/FxnOqvkbHvIQn6EgwxM2HJ7pvvx/UzQ/5lJEXewiI4L0wvsC9ZSEEZ51fH+0mdUmiEWlxyW2dID9iHV4Jr8fZsNRh4h+qOk4FFeDNOoE9PpBp4gHl1CDcsn9y+YxvpMO5cnyaTd3zStMPYwkrhLk6NRSocZKbs7SQPfR+kiRfqIMlOBaFmtEPPBTNJyKu+suKn0iT34QzXT+ed+wlg+HtJHHHwlHjMKvtIbOEx2fiaWBpB6++trHlIFSa6Qgpd3BODh4tiIjWyKr6FHz4zFUAINvlAiMLTOZCXlWw7SewVN1Wmw/mZSmQIDAQAB",
+  "permissions": ["activeTab", "scripting", "contextMenus", "nativeMessaging"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_title": "Xdownload2", "default_popup": "popup.html" }
+}

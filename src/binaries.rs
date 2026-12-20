@@ -24,7 +24,7 @@ fn err(error: impl std::fmt::Display) -> String {
 }
 
 /// HTTPS through Windows' own TLS stack and certificate store.
-fn agent() -> ureq::Agent {
+pub(crate) fn agent() -> ureq::Agent {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
     ureq::Agent::config_builder()
         .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build())
@@ -116,6 +116,15 @@ fn copy_with_progress(from: &mut dyn Read, to: &mut dyn Write, total: Option<u64
 /// Streams `url` into `dest.part`, verifies it, then renames it into place — a damaged or
 /// tampered download never becomes `dest`.
 fn download_file(agent: &ureq::Agent, url: &str, dest: &Path, expected: &str, label: &str, job: &Job, on_progress: &mut dyn FnMut(f32)) -> Res<()> {
+    fetch(agent, url, dest, job, on_progress, |part| verify_sha256(part, expected, label))
+}
+
+/// `download_file` for a file nobody published a checksum for (a photo of a post).
+pub fn fetch_file(agent: &ureq::Agent, url: &str, dest: &Path, job: &Job) -> Res<()> {
+    fetch(agent, url, dest, job, &mut |_| {}, |_| Ok(()))
+}
+
+fn fetch(agent: &ureq::Agent, url: &str, dest: &Path, job: &Job, on_progress: &mut dyn FnMut(f32), check: impl FnOnce(&Path) -> Res<()>) -> Res<()> {
     let part = with_suffix(dest, &part_suffix());
     let result = (|| {
         let mut response = agent.get(url).call().map_err(err)?;
@@ -124,7 +133,7 @@ fn download_file(agent: &ureq::Agent, url: &str, dest: &Path, expected: &str, la
         copy_with_progress(&mut response.body_mut().as_reader(), &mut file, total, job, on_progress)?;
         file.sync_all().map_err(err)?;
         drop(file);
-        verify_sha256(&part, expected, label)?;
+        check(&part)?;
         std::fs::rename(&part, dest).map_err(err)
     })();
     if result.is_err() {
@@ -133,12 +142,11 @@ fn download_file(agent: &ureq::Agent, url: &str, dest: &Path, expected: &str, la
     result
 }
 
-/// Writes the archive's `bin/ffmpeg.exe` to `dest` (through `dest.part`, so an interrupted
-/// extraction never leaves a broken ffmpeg.exe to be reused).
-pub fn extract_ffmpeg(zip_path: &Path, dest: &Path) -> Res<()> {
+/// Extracts only the requested executable and publishes it after the write completes.
+fn extract_tool(zip_path: &Path, dest: &Path, suffix: &str) -> Res<()> {
     let mut archive = zip::ZipArchive::new(std::fs::File::open(zip_path).map_err(err)?).map_err(err)?;
-    let member = archive.file_names().find(|name| name.ends_with("/bin/ffmpeg.exe")).map(str::to_owned)
-        .ok_or_else(|| fill("zip_no_ffmpeg", &[]))?;
+    let member = archive.file_names().find(|name| name.ends_with(suffix)).map(str::to_owned)
+        .ok_or_else(|| fill("zip_missing", &[("name", suffix)]))?;
     let part = with_suffix(dest, &part_suffix());
     let result = (|| {
         let mut source = archive.by_name(&member).map_err(err)?;
@@ -165,7 +173,7 @@ fn bin_dir() -> Res<PathBuf> {
 
 /// A download or extraction in progress, or one a closed run left behind.
 fn is_temporary(name: &str) -> bool {
-    name.ends_with(PART_END) || (name.starts_with(ZIP_START) && name.ends_with(ZIP_END))
+    name.ends_with(PART_END) || ((name.starts_with(ZIP_START) || name.starts_with("aria2.")) && name.ends_with(ZIP_END))
 }
 
 /// Deletes the cached yt-dlp and ffmpeg so they are downloaded again when next needed (the
@@ -178,7 +186,7 @@ pub fn forget() -> bool {
         Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return false,
     };
-    bin_dir().is_ok_and(|dir| retire(&dir, &[YTDLP_EXE, FFMPEG_EXE]))
+    bin_dir().is_ok_and(|dir| retire(&dir, &[YTDLP_EXE, FFMPEG_EXE, "aria2c.exe"]))
 }
 
 /// Moves `names` in `dir` out of the way, all or none, and deletes them when it can. A tool
@@ -234,8 +242,25 @@ pub fn ensure_ffmpeg(job: &Job, on_progress: &mut dyn FnMut(f32)) -> Res<String>
         let expected = fetch_expected(&format!("{FFMPEG_BASE_URL}{FFMPEG_SUMS}"), FFMPEG_ZIP)?;
         let zip_path = ffmpeg_zip(&dir);
         let result = download_file(&agent, &format!("{FFMPEG_BASE_URL}{FFMPEG_ZIP}"), &zip_path, &expected, "ffmpeg", job, on_progress)
-            .and_then(|()| extract_ffmpeg(&zip_path, &path));
+            .and_then(|()| extract_tool(&zip_path, &path, "/bin/ffmpeg.exe"));
         let _ = std::fs::remove_file(&zip_path);
+        result?;
+    }
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// SHA-256 of the x64 release archive, also published in the WinGet aria2.aria2 manifest.
+pub fn ensure_aria2(job: &Job, progress: &mut dyn FnMut(f32)) -> Res<String> {
+    const URL: &str = "https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-64bit-build1.zip";
+    const HASH: &str = "67d015301eef0b612191212d564c5bb0a14b5b9c4796b76454276a4d28d9b288";
+    let _guard = PREPARING.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = bin_dir()?;
+    let path = dir.join("aria2c.exe");
+    if !path.is_file() {
+        let archive = dir.join(format!("aria2.{}.zip", std::process::id()));
+        let result = download_file(&agent(), URL, &archive, HASH, "aria2", job, progress)
+            .and_then(|()| extract_tool(&archive, &path, "/aria2c.exe"));
+        let _ = std::fs::remove_file(archive);
         result?;
     }
     Ok(path.to_string_lossy().into_owned())
@@ -338,11 +363,11 @@ mod tests {
         };
         write(&[("build/bin/ffprobe.exe", "probe"), ("build/bin/ffmpeg.exe", "the real one"), ("build/doc/ffmpeg.exe.txt", "doc")]);
         let dest = dir.join("ffmpeg.exe");
-        extract_ffmpeg(&zip_path, &dest).unwrap();
+        extract_tool(&zip_path, &dest, "/bin/ffmpeg.exe").unwrap();
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), "the real one");
         assert!(!with_suffix(&dest, &part_suffix()).exists());
         write(&[("build/bin/ffprobe.exe", "probe")]);
-        assert!(extract_ffmpeg(&zip_path, &dir.join("none.exe")).is_err());
+        assert!(extract_tool(&zip_path, &dir.join("none.exe"), "/bin/ffmpeg.exe").is_err());
         assert!(!dir.join("none.exe").exists());
         let _ = std::fs::remove_dir_all(dir);
     }

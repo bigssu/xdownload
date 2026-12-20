@@ -28,39 +28,85 @@ if (-not (Select-String -Path assets\xdownload2.manifest -Pattern "version=`"$([
     throw "assets\xdownload2.manifest does not carry version $version.0"
 }
 
-# A stale exe must never be shipped after a failed build. The target is fixed in
-# .cargo\config.toml; target\release is where older builds used to land.
-$target = 'target\x86_64-pc-windows-msvc\release\xdownload2.exe'
-Remove-Item $target, 'target\release\xdownload2.exe', 'target\debug\xdownload2.exe' -ErrorAction SilentlyContinue
-if (Test-Path dist) {
-    try { Remove-Item dist -Recurse -Force }
-    catch { throw 'dist\ cannot be replaced: close the running xdownload2.exe (it was started from dist\) and run this again' }
+$root = (Resolve-Path -LiteralPath .).Path
+$target = Join-Path $root 'target/x86_64-pc-windows-msvc/release/xdownload2.exe'
+$dist = Join-Path $root 'dist'
+$previous = Join-Path $root '.dist-previous'
+$stage = Join-Path $root ('.dist-stage-' + [guid]::NewGuid().ToString('N'))
+[IO.Directory]::CreateDirectory((Join-Path $root 'target')) | Out-Null
+$lock = [IO.File]::Open((Join-Path $root 'target/release-package.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+
+function Remove-GeneratedFolder([string] $Folder) {
+    if (-not (Test-Path -LiteralPath $Folder)) { return }
+    $resolved = (Resolve-Path -LiteralPath $Folder).Path
+    if ($resolved -notin @($stage, $previous) -or (Split-Path $resolved) -ne $root) { throw "Unexpected package path $resolved" }
+    if ((Get-Item -LiteralPath $resolved -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Unexpected linked package directory $resolved" }
+    foreach ($name in 'xdownload2.exe','xdownload2.exe.sha256','xdownload2.json','xdownload2-browser.zip') {
+        $file = Join-Path $resolved $name
+        if ([IO.File]::Exists($file)) { Remove-Item -LiteralPath $file -Force }
+    }
+    # Never remove unrelated files left in a package directory.
+    if (-not (Get-ChildItem -LiteralPath $resolved -Force)) { [IO.Directory]::Delete($resolved) }
 }
 
-if (-not $SkipTests) {
-    Invoke-Checked 'cargo test' { cargo test --release }
+try {
+    foreach ($folder in $dist, $previous) {
+        if (Test-Path -LiteralPath $folder) {
+            $item = Get-Item -LiteralPath $folder -Force
+            if (-not $item.PSIsContainer -or $item.FullName -ne $folder -or
+                ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Unexpected package directory $folder" }
+        }
+    }
+    if ((Test-Path -LiteralPath $previous) -and -not (Test-Path -LiteralPath $dist)) {
+        [IO.Directory]::Move($previous, $dist)
+    }
+    if (-not $SkipTests) {
+        Invoke-Checked 'cargo test' { cargo test --release --locked }
+    }
+    Invoke-Checked 'cargo build' { cargo build --release --locked }
+    if (-not (Test-Path $target)) { throw "build produced no $target" }
+
+    New-Item -ItemType Directory -Path $stage | Out-Null
+    $exe = Join-Path $stage 'xdownload2.exe'
+    Copy-Item $target $exe
+
+    if ($CertThumbprint) {
+        $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' | Sort-Object FullName | Select-Object -Last 1
+        if (-not $signtool) { throw 'signtool.exe not found (install the Windows SDK)' }
+        Invoke-Checked 'signtool' { & $signtool.FullName sign /sha1 $CertThumbprint /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $exe }
+    }
+
+    # The hash is taken last, from the exact file that will be uploaded.
+    $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+    "$hash  xdownload2.exe" | Set-Content -LiteralPath (Join-Path $stage 'xdownload2.exe.sha256') -Encoding ascii
+    [ordered]@{ version = $version; url = "$BaseUrl/xdownload2.exe"; sha256 = $hash } |
+        ConvertTo-Json | Set-Content -LiteralPath (Join-Path $stage 'xdownload2.json') -Encoding utf8
+
+    $fileVersion = (Get-Item $exe).VersionInfo.ProductVersion
+    if ($fileVersion -ne $version) { throw "exe reports version $fileVersion, expected $version" }
+    $signed = if ($CertThumbprint) { 'signed' } else { 'UNSIGNED' }
+    $zip = Join-Path $stage 'xdownload2-browser.zip'
+    Compress-Archive -Path 'browser\*' -DestinationPath $zip
+    $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+    try {
+        if (-not ($archive.Entries.FullName -replace '\\','/' -contains 'extension/manifest.json')) { throw 'Browser manifest missing from zip' }
+    } finally { $archive.Dispose() }
+    if ((Get-Content -Raw -LiteralPath (Join-Path $stage 'xdownload2.json') | ConvertFrom-Json).sha256 -ne $hash -or
+        (Get-Content -Raw -LiteralPath (Join-Path $stage 'xdownload2.exe.sha256')).Trim() -ne "$hash  xdownload2.exe") { throw 'Package checksum mismatch' }
+
+    if (Test-Path -LiteralPath $previous) {
+        # Keep any additional user files from an earlier release in a separately named backup.
+        [IO.Directory]::Move($previous, (Join-Path $root ('.dist-backup-' + [guid]::NewGuid().ToString('N'))))
+    }
+    if (Test-Path -LiteralPath $dist) { [IO.Directory]::Move($dist, $previous) }
+    try { [IO.Directory]::Move($stage, $dist) }
+    catch {
+        if (Test-Path -LiteralPath $previous) { [IO.Directory]::Move($previous, $dist) }
+        throw
+    }
+    try { Remove-GeneratedFolder $previous }
+    catch { Write-Warning "New release is ready. Previous files retained at $previous ($($_.Exception.Message))" }
+    Write-Host "dist ready: xdownload2.exe $version ($signed, $([math]::Round((Get-Item (Join-Path $dist 'xdownload2.exe')).Length / 1MB, 1)) MB)"
+} finally {
+    try { Remove-GeneratedFolder $stage } finally { $lock.Dispose() }
 }
-Invoke-Checked 'cargo build' { cargo build --release }
-if (-not (Test-Path $target)) { throw "build produced no $target" }
-
-New-Item -ItemType Directory dist | Out-Null
-$exe = 'dist\xdownload2.exe'
-Copy-Item $target $exe
-
-if ($CertThumbprint) {
-    $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' | Sort-Object FullName | Select-Object -Last 1
-    if (-not $signtool) { throw 'signtool.exe not found (install the Windows SDK)' }
-    Invoke-Checked 'signtool' { & $signtool.FullName sign /sha1 $CertThumbprint /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $exe }
-}
-
-# The hash is taken last, from the exact file that will be uploaded.
-$hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
-"$hash  xdownload2.exe" | Set-Content dist\xdownload2.exe.sha256 -Encoding ascii
-[ordered]@{ version = $version; url = "$BaseUrl/xdownload2.exe"; sha256 = $hash } |
-    ConvertTo-Json | Set-Content dist\xdownload2.json -Encoding utf8
-
-$fileVersion = (Get-Item $exe).VersionInfo.ProductVersion
-if ($fileVersion -ne $version) { throw "exe reports version $fileVersion, expected $version" }
-$signed = if ($CertThumbprint) { 'signed' } else { 'UNSIGNED' }
-Write-Host "dist\ ready: xdownload2.exe $version ($signed, $([math]::Round((Get-Item $exe).Length / 1MB, 1)) MB)"
-Write-Host "Upload the three files in dist\ to $BaseUrl/"

@@ -11,7 +11,7 @@ fn main() {
     resource.set_icon("assets/xdownload2.ico");
     // Shown in Explorer's Properties > Details and in the SmartScreen / UAC dialogs.
     resource.set("ProductName", "Xdownload2");
-    resource.set("FileDescription", "Xdownload2 - YouTube downloader and media converter");
+    resource.set("FileDescription", "Xdownload2 - Download manager and media converter");
     resource.set("OriginalFilename", "xdownload2.exe");
     resource.set("InternalName", "xdownload2");
     resource.set("LegalCopyright", "Copyright (c) 2026 bigssu");

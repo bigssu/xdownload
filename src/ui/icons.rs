@@ -4,11 +4,11 @@ use egui_phosphor::regular as ph;
 
 /// Every icon name the app uses.
 #[cfg(test)]
-pub const NAMES: [&str; 39] = [
+pub const NAMES: [&str; 40] = [
     "close", "min", "max", "download", "cancel", "folder", "file", "film", "music", "video", "image", "logo",
     "retry", "trash", "done", "failed", "waiting", "stopped", "sweep", "open", "update",
     "convert", "history", "settings", "subs", "info", "playlist", "best", "running", "quality", "balanced", "small",
-    "source", "subfolders", "gpu", "cpu", "files", "paste", "parallel",
+    "source", "subfolders", "gpu", "cpu", "files", "paste", "parallel", "pause",
 ];
 
 pub fn glyph(name: &str) -> Option<&'static str> {
@@ -28,6 +28,7 @@ pub fn glyph(name: &str) -> Option<&'static str> {
         "done" => ph::CHECK_CIRCLE,
         "failed" => ph::WARNING_CIRCLE,
         "waiting" => ph::HOURGLASS,
+        "pause" => ph::PAUSE,
         "stopped" => ph::PROHIBIT,
         "sweep" => ph::BROOM,
         "open" => ph::ARROW_SQUARE_OUT,

@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Xdownload2</title>
+<style>
+  :root { color-scheme: dark; font: 14px "Segoe UI", "Malgun Gothic", sans-serif; background: #191d29; color: #eef0f8; }
+  body { width: 320px; margin: 16px; }
+  h1 { font-size: 17px; margin: 0 0 12px; }
+  button { font: inherit; text-align: left; display: block; width: 100%; margin: 6px 0; padding: 9px 11px; border: 1px solid #424859; border-radius: 7px; color: inherit; background: #222836; cursor: pointer; }
+  [hidden] { display: none; }
+  button:hover, button:focus-visible { border-color: #839aff; }
+  #media { max-height: 320px; overflow: auto; }
+  small { color: #b8c2d7; display: block; margin-top: 3px; }
+  span, small { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; display: block; }
+  #status:empty { display: none; }
+</style>
+<h1>Xdownload2</h1>
+<button type="button" id="page" hidden></button>
+<div id="media"></div>
+<p id="status" role="status"></p>
+<script src="send.js"></script>
+<script src="popup.js"></script>
+</html>

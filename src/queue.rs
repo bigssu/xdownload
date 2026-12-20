@@ -65,6 +65,7 @@ impl Limits {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum State {
     Waiting,
+    Paused,
     Running,
     Done,
     Failed,
@@ -83,10 +84,13 @@ pub enum Note {
     Speed { speed: String, eta: String },
     Encoder(&'static str),
     Error(String),
+    /// The post held photos and no video; the row asks whether to save them instead.
+    Photos,
 }
 
 pub struct Item {
     pub id: u64,
+    pub journal: Option<u64>,
     pub work: Work,
     pub title: String,
     pub state: State,
@@ -96,23 +100,50 @@ pub struct Item {
     /// The newest finished file (a playlist finishes several).
     pub file: Option<PathBuf>,
     job: Option<Arc<Job>>,
+    pause_requested: bool,
 }
 
 impl Item {
+    fn pause(&mut self) {
+        if self.work.class() != Class::Download { return; }
+        match self.state {
+            State::Waiting => self.state = State::Paused,
+            State::Running if !self.cancelling() => {
+                self.pause_requested = true;
+                if let Some(job) = self.job.clone() {
+                    std::thread::spawn(move || job.cancel());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn restart(&mut self, id: u64) {
+        self.pause_requested = false;
+        (self.id, self.state, self.progress, self.note, self.file) = (id, State::Waiting, 0.0, Note::None, None);
+    }
+
+    pub fn pausing(&self) -> bool {
+        self.state == State::Running && self.pause_requested
+    }
+
     pub fn finished(&self) -> bool {
-        !matches!(self.state, State::Waiting | State::Running)
+        matches!(self.state, State::Done | State::Failed | State::Cancelled)
     }
 
     /// True once a cancel was asked for but the worker has not stopped yet.
     pub fn cancelling(&self) -> bool {
-        self.state == State::Running && self.job.as_ref().is_some_and(|job| job.cancelled())
+        self.pausing() || (self.state == State::Running && self.job.as_ref().is_some_and(|job| job.cancelled()))
     }
 }
 
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
     Done,
+    Paused(String),
     Failed(String),
+    /// Nothing was saved: the post held only photos.
+    Photos,
     Cancelled,
 }
 
@@ -181,6 +212,7 @@ impl Queue {
             ("https://youtu.be/waiting", State::Waiting, 0.0, Note::None),
             ("Finished video", State::Done, 1.0, Note::None),
             ("Private video", State::Failed, 0.0, Note::Error("exit 1".into())),
+            ("https://example.org/photo-post", State::Failed, 0.0, Note::Photos),
         ];
         for (n, (title, state, progress, note)) in samples.into_iter().enumerate() {
             let id = queue.add(Work::Download { url: format!("https://youtu.be/demo{n}"), options: options.clone() }).unwrap_or_default();
@@ -208,13 +240,18 @@ impl Queue {
         let mut active: HashSet<Key> = self.items.iter().filter(|item| !item.finished()).map(|item| Key::of(&item.work)).collect();
         let mut added = 0;
         for work in works {
+            if matches!(&work, Work::Download { url, .. } if crate::transfer::redacted_url(url).is_some()) { continue; }
             if active.insert(Key::of(&work)) {
-                self.next_id += 1;
-                self.items.push(Item { id: self.next_id, title: default_title(&work), work, state: State::Waiting, progress: 0.0, note: Note::None, file: None, job: None });
+                self.push(work, State::Waiting);
                 added += 1;
             }
         }
         added
+    }
+
+    pub(crate) fn push(&mut self, work: Work, state: State) {
+        self.next_id += 1;
+        self.items.push(Item { id: self.next_id, journal: None, title: default_title(&work), work, state, progress: 0.0, note: Note::None, file: None, job: None, pause_requested: false });
     }
 
     fn get_mut(&mut self, id: u64) -> Option<&mut Item> {
@@ -226,19 +263,29 @@ impl Queue {
     }
 
     /// Anything waiting or running.
+    #[cfg(test)]
     pub fn active(&self) -> bool {
-        self.items.iter().any(|item| !item.finished())
+        self.items.iter().any(|item| matches!(item.state, State::Waiting | State::Running))
     }
 
     /// Marks the next waiting items as running, within each class's limit, and returns what to
     /// start: the caller spawns one worker per entry.
     pub fn start_next(&mut self, limits: Limits) -> Vec<(u64, Work, Arc<Job>)> {
         let mut started = Vec::new();
+        // A recovered request can share a URL with a newly accepted request. Their
+        // yt-dlp intermediate files must never be written by two workers at once.
+        let mut running_urls: HashSet<_> = self.items.iter().filter_map(|item| match &item.work {
+            Work::Download { url, .. } if item.state == State::Running => Some(url.clone()),
+            _ => None,
+        }).collect();
         for class in [Class::Download, Class::Video, Class::Image] {
             let mut free = limits.of(class).saturating_sub(self.items.iter().filter(|item| item.state == State::Running && item.work.class() == class).count());
             for item in self.items.iter_mut().filter(|item| item.state == State::Waiting && item.work.class() == class) {
                 if free == 0 {
                     break;
+                }
+                if let Work::Download { url, .. } = &item.work {
+                    if !running_urls.insert(url.clone()) { continue; }
                 }
                 free -= 1;
                 let job = Arc::new(Job::default());
@@ -258,6 +305,9 @@ impl Queue {
             Update::Progress(fraction) => item.progress = fraction.clamp(0.0, 1.0),
             Update::Note(note) => item.note = note,
             Update::File { path, title } => {
+                if let Work::Download { options, .. } = &item.work {
+                    if options.original { item.title = title.clone(); }
+                }
                 item.file = Some(path.clone());
                 if matches!(item.work, Work::Download { .. }) {
                     return Applied::Downloaded(item, path, title);
@@ -267,8 +317,11 @@ impl Queue {
                 item.job = None;
                 match outcome {
                     Outcome::Done => (item.state, item.progress) = (State::Done, 1.0),
+                    Outcome::Paused(error) => (item.state, item.note) = (State::Paused, Note::Error(error)),
+                    Outcome::Cancelled if item.pause_requested => (item.state, item.note) = (State::Paused, Note::None),
                     Outcome::Cancelled => (item.state, item.note) = (State::Cancelled, Note::None),
                     Outcome::Failed(error) => (item.state, item.note) = (State::Failed, Note::Error(error)),
+                    Outcome::Photos => (item.state, item.note) = (State::Failed, Note::Photos),
                 }
                 return Applied::Finished;
             }
@@ -276,12 +329,28 @@ impl Queue {
         Applied::Nothing
     }
 
+    pub fn pause(&mut self, id: u64) {
+        if let Some(item) = self.get_mut(id) { item.pause(); }
+    }
+
+    pub fn pause_downloads(&mut self) {
+        for item in &mut self.items { item.pause(); }
+    }
+
+    pub fn resume_downloads(&mut self) {
+        for item in self.items.iter_mut().filter(|i| i.state == State::Paused) {
+            self.next_id += 1;
+            item.restart(self.next_id);
+        }
+    }
+
     /// Cancels one item. A waiting item stops at once; a running one keeps its slot until its
     /// worker reports back, so its process is really gone before another starts.
     pub fn cancel(&mut self, id: u64) {
         let Some(item) = self.get_mut(id) else { return };
+        item.pause_requested = false;
         match item.state {
-            State::Waiting => item.state = State::Cancelled,
+            State::Waiting | State::Paused => item.state = State::Cancelled,
             State::Running => {
                 if let Some(job) = item.job.clone() {
                     // Killing a process tree can take a moment; keep it off the UI thread.
@@ -316,11 +385,22 @@ impl Queue {
 
     /// Queues a failed or cancelled item again, in place, under a new id.
     pub fn retry(&mut self, id: u64) {
+        let Some(target) = self.items.iter().find(|i| i.id == id) else { return };
+        let key = Key::of(&target.work);
+        if target.state != State::Paused && self.items.iter().any(|i| i.id != id && !i.finished() && Key::of(&i.work) == key) { return; }
         self.next_id += 1;
         let next_id = self.next_id;
-        if let Some(item) = self.get_mut(id).filter(|item| matches!(item.state, State::Failed | State::Cancelled)) {
-            (item.id, item.state, item.progress, item.note, item.file) = (next_id, State::Waiting, 0.0, Note::None, None);
+        if let Some(item) = self.get_mut(id).filter(|item| matches!(item.state, State::Failed | State::Cancelled | State::Paused)) {
+            item.restart(next_id);
         }
+    }
+
+    /// The user's yes to a row that asks about photos: queues the post again to save them.
+    pub fn save_photos(&mut self, id: u64) {
+        if let Some(Item { work: Work::Download { options, .. }, note: Note::Photos, .. }) = self.get_mut(id) {
+            options.photos = true;
+        }
+        self.retry(id);
     }
 
     /// Removes an item that is not running.
@@ -340,10 +420,15 @@ pub fn run(work: Work, job: &Job, use_gpu: bool, send: &dyn Fn(Update)) {
         return send(Update::Finished(Outcome::Cancelled));
     }
     let outcome = match run_inner(&work, job, use_gpu, send) {
+        // Original transfers return success only after publishing the final path.
+        Ok(0) if matches!(&work, Work::Download { options, .. } if options.original) => Outcome::Done,
         _ if job.cancelled() => Outcome::Cancelled,
         Ok(0) => Outcome::Done,
         Ok(CANCELLED) => Outcome::Cancelled,
+        Ok(PHOTOS) => Outcome::Photos,
         Ok(code) => Outcome::Failed(format!("exit {code}")),
+        Err(error) if matches!(&work, Work::Download { options, .. } if crate::transfer::publication_dir(options)
+            .is_some_and(|dir| dir.join("intent.json").try_exists().unwrap_or(true))) => Outcome::Paused(error),
         Err(error) => Outcome::Failed(error),
     };
     send(Update::Finished(outcome));
@@ -354,6 +439,7 @@ fn run_inner(work: &Work, job: &Job, use_gpu: bool, send: &dyn Fn(Update)) -> Re
     let mut prep_progress = |fraction: f32| send(Update::Progress(fraction));
     match work {
         Work::Download { url, options } => {
+            if options.original { return crate::transfer::download(url, options, job, send); }
             let ytdlp = binaries::ensure_ytdlp(job, &mut prep_progress)?;
             let ffmpeg = binaries::ensure_ffmpeg(job, &mut prep_progress)?;
             send(Update::Progress(0.0));
@@ -365,6 +451,8 @@ fn run_inner(work: &Work, job: &Job, use_gpu: bool, send: &dyn Fn(Update)) -> Re
             // The video being downloaded: its streams (video and audio arrive one after the
             // other, each 0..100%) and its title. Set again for every playlist video and retry.
             let (mut streams, mut title) = (String::new(), String::new());
+            let (mut photos, mut saved) = (false, false);
+            let mut listed: Vec<(String, String)> = Vec::new();
             let on_retry = &mut || {
                 reason.borrow_mut().clear();
                 send(Update::Note(Note::Retrying));
@@ -386,11 +474,20 @@ fn run_inner(work: &Work, job: &Job, use_gpu: bool, send: &dyn Fn(Update)) -> Re
                         None => name.to_owned(),
                     }));
                 }
-                Event::File(path) => send(Update::File { path: PathBuf::from(path), title: title.clone() }),
-                Event::Error(text) => *reason.borrow_mut() = text.to_owned(),
+                Event::File(path) => {
+                    saved = true;
+                    send(Update::File { path: PathBuf::from(path), title: title.clone() });
+                }
+                // yt-dlp reports every photo of a post this way: it only downloads videos.
+                Event::Error(text) if text.contains("No video formats found") => photos = true,
+                Event::Error(text) => *reason.borrow_mut() = explain(text, options),
+                // A retry lists the photos of its first attempt again.
+                Event::Photo { url, file } => if listed.iter().all(|(_, known)| known != file) { listed.push((url, file.to_owned())) },
             }).map_err(|error| error.to_string())?;
-            let reason = reason.into_inner();
-            if code == 0 || code == CANCELLED || reason.is_empty() { Ok(code) } else { Err(reason) }
+            if options.photos && code == 0 {
+                return fetch_photos(&listed, job, send);
+            }
+            download_outcome(code, reason.into_inner(), photos, saved)
         }
         Work::Convert { source, target } => {
             let ffmpeg = binaries::ensure_ffmpeg(job, &mut prep_progress)?;
@@ -407,6 +504,49 @@ fn run_inner(work: &Work, job: &Job, use_gpu: bool, send: &dyn Fn(Update)) -> Re
             Ok(converted.code)
         }
     }
+}
+
+/// yt-dlp's reason for a failure, replaced where the app can say what to do about it.
+fn explain(text: &str, options: &Options) -> String {
+    if options.format == downloader::Format::Mp4 && options.height > 0 && text.contains("Requested format is not available") {
+        crate::i18n::fill("height_unavailable", &[("height", &options.height.to_string())])
+    } else if text.contains("--cookies") || text.contains("isn't available to everyone") {
+        // yt-dlp names its cookie options when a login would help; Instagram's audience limit does not.
+        let file = downloader::cookies_path().unwrap_or_default();
+        crate::i18n::fill("login_needed", &[("name", &file.to_string_lossy())])
+    } else {
+        text.to_owned()
+    }
+}
+
+/// How a finished yt-dlp run counts. Photos are not downloaded: a post of nothing else fails
+/// with that reason, and photos next to saved videos do not fail the post.
+fn download_outcome(code: i32, reason: String, photos: bool, saved: bool) -> Result<i32, String> {
+    if code == 0 || code == CANCELLED { Ok(code) }
+    else if !reason.is_empty() { Err(reason) }
+    else if photos && saved { Ok(0) }
+    else if photos { Ok(PHOTOS) }
+    else { Ok(code) }
+}
+
+/// What a download returns for a post in which yt-dlp found only photos (no exit code of its own).
+const PHOTOS: i32 = -2;
+
+/// Fetches the photos yt-dlp listed (address, file name the video would have had), one file each.
+fn fetch_photos(listed: &[(String, String)], job: &Job, send: &dyn Fn(Update)) -> Result<i32, String> {
+    if listed.is_empty() {
+        return Err(crate::i18n::tr("no_photos").to_owned());
+    }
+    let agent = binaries::agent();
+    for (n, (url, file)) in listed.iter().enumerate() {
+        let path = downloader::photo_path(url, file).ok_or_else(|| crate::i18n::tr("no_photos").to_owned())?;
+        let title = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        send(Update::Title(format!("({}/{}) {title}", n + 1, listed.len())));
+        binaries::fetch_file(&agent, url, &path, job)?;
+        send(Update::Progress((n + 1) as f32 / listed.len() as f32));
+        send(Update::File { path, title });
+    }
+    Ok(0)
 }
 
 /// Overall progress (0..=1) of a download whose streams (`137+140`) arrive one after the
@@ -426,10 +566,11 @@ fn download_progress(streams: &str, stream: &str, percent: f32) -> Option<f32> {
 pub fn history_entry(item: &Item, file: &std::path::Path, title: String) -> Option<settings::Entry> {
     let Work::Download { url, options } = &item.work else { return None };
     Some(settings::Entry {
-        url: url.clone(),
-        title,
+        url: url.clone(), task: options.task,
+        title, clip: options.clip, sha256: options.sha256.clone(), playlist: Some(options.playlist),
+        playlist_items: if options.playlist { options.playlist_items.clone() } else { String::new() },
         file: file.to_string_lossy().into_owned(),
-        format: options.format.name().into(),
+        format: if options.original { "file" } else { options.format.name() }.into(),
         quality: options.quality_name(),
         path: options.out_dir.clone(),
         when: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
@@ -443,7 +584,7 @@ mod tests {
     use crate::downloader::Format;
 
     fn download(url: &str) -> Work {
-        Work::Download { url: url.into(), options: Options { format: Format::Mp4, height: 720, subs: false, embed_info: false, playlist: false, out_dir: "C:/out".into() } }
+        Work::Download { url: url.into(), options: Options { format: Format::Mp4, height: 720, subs: false, embed_info: false, playlist: false, original: false, task: None, sha256: String::new(), rate_kib: 0, clip: None, playlist_items: String::new(), out_dir: "C:/out".into(), photos: false } }
     }
 
     fn image(name: &str) -> Work {
@@ -560,6 +701,37 @@ mod tests {
         assert_eq!(download_progress("137+140", "137+140", 40.0), Some(0.4), "both streams fetched together by ffmpeg");
         assert_eq!(download_progress("", "", 40.0), Some(0.4), "a site that names no streams");
         assert_eq!(download_progress("137+140", "", 100.0), None, "a subtitle does not move the bar");
+    }
+
+    #[test]
+    fn failures_say_what_the_user_can_do() {
+        let options = Options { format: Format::Mp4, height: 0, subs: false, embed_info: false, playlist: false, original: false, task: None, sha256: String::new(), rate_kib: 0, clip: None, playlist_items: String::new(), out_dir: String::new(), photos: false };
+        for login in ["This content isn't available to everyone: It can't be seen by certain audiences.", "Private video. Use --cookies-from-browser or --cookies for the authentication"] {
+            assert!(explain(login, &options).contains("cookies.txt") && !explain(login, &options).contains("--cookies"), "{login}");
+        }
+        assert_eq!(explain("Video unavailable", &options), "Video unavailable");
+        assert_eq!(download_outcome(0, String::new(), true, true), Ok(0));
+        assert_eq!(download_outcome(1, String::new(), true, true), Ok(0), "the videos of a mixed post were saved");
+        assert_eq!(download_outcome(1, String::new(), true, false), Ok(PHOTOS), "a post of only photos asks instead of failing");
+        assert!(fetch_photos(&[], &Job::default(), &|_| {}).is_err_and(|reason| reason != "no_photos"));
+    }
+
+    #[test]
+    fn a_post_of_photos_asks_and_a_yes_queues_it_again_for_the_photos() {
+        let mut queue = Queue::default();
+        let id = queue.add(download("a")).unwrap();
+        queue.save_photos(id);
+        assert!(matches!(&queue.items[0].work, Work::Download { options, .. } if !options.photos), "only a row that asks takes the answer");
+        queue.start_next(LIMITS);
+        finish(&mut queue, id, Outcome::Photos);
+        assert_eq!((queue.items[0].state, &queue.items[0].note), (State::Failed, &Note::Photos));
+        queue.save_photos(id);
+        let item = &queue.items[0];
+        assert!(item.id != id && item.state == State::Waiting && item.note == Note::None);
+        assert!(matches!(&item.work, Work::Download { options, .. } if options.photos));
+        assert_eq!(download_outcome(1, "Network".into(), true, true), Err("Network".into()), "another failure still fails the post");
+        assert_eq!(download_outcome(1, String::new(), false, false), Ok(1));
+        assert_eq!(download_outcome(CANCELLED, "x".into(), false, false), Ok(CANCELLED));
     }
 
     #[test]

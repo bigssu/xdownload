@@ -68,9 +68,10 @@ fn row_buttons(ui: &mut egui::Ui, rect: Rect, body: impl FnOnce(&mut egui::Ui)) 
 
 /// The second line of a work-list row: numbers and messages only. The state itself is the
 /// row's icon (and its tip).
-fn item_detail(item: &Item) -> (String, egui::Color32) {
+pub(super) fn item_detail(item: &Item) -> (String, egui::Color32) {
     match (&item.state, &item.note) {
-        (State::Failed, Note::Error(error)) => (error.clone(), RED),
+        (State::Failed | State::Paused, Note::Error(error)) => (error.clone(), RED),
+        (State::Failed, Note::Photos) => (tr("photos_ask").into(), theme::ACCENT),
         (State::Done, Note::Encoder(name)) => (name.to_string(), MUTED),
         (State::Running, _) if item.cancelling() => (String::new(), MUTED),
         (State::Running, note) => {
@@ -80,7 +81,7 @@ fn item_detail(item: &Item) -> (String, egui::Color32) {
                 Note::Retrying => tr("st_retrying").into(),
                 Note::Speed { speed, eta } => [percent.as_str(), speed, eta].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · "),
                 Note::Encoder(name) => format!("{percent} · {name}"),
-                Note::None | Note::Error(_) => percent,
+                Note::None | Note::Error(_) | Note::Photos => percent,
             };
             (text, MUTED)
         }
@@ -90,13 +91,16 @@ fn item_detail(item: &Item) -> (String, egui::Color32) {
 
 /// Icon, colour and tip for an item's state.
 fn item_state(item: &Item) -> (&'static str, egui::Color32, &'static str) {
+    if item.pausing() { return ("pause", MUTED, "st_pausing"); }
     if item.cancelling() {
         return ("stopped", MUTED, "st_cancelling");
     }
     match item.state {
+        State::Failed if item.note == Note::Photos => ("image", theme::ACCENT, "photos_ask"),
         State::Done => ("done", SUCCESS, "st_done"),
         State::Failed => ("failed", RED, "st_failed_tip"),
         State::Cancelled => ("stopped", MUTED, "st_cancelled"),
+        State::Paused => ("pause", MUTED, "st_paused"),
         State::Waiting => ("waiting", MUTED, "st_waiting"),
         State::Running => (match item.work.class() {
             Class::Download => "download",
@@ -108,10 +112,14 @@ fn item_state(item: &Item) -> (&'static str, egui::Color32, &'static str) {
 
 enum Act {
     Cancel(u64),
+    Pause(u64),
     Retry(u64),
+    Photos(u64),
     Remove(u64),
     Reveal(std::path::PathBuf),
     CancelAll,
+    PauseDownloads,
+    ResumeDownloads,
     ClearFinished,
 }
 
@@ -141,24 +149,53 @@ impl App {
             ui.add(egui::TextEdit::multiline(&mut self.urls).desired_rows(4).desired_width(f32::INFINITY).hint_text(tr("url_label")));
         });
 
-        let mp4 = self.s.format == 0;
         ui.horizontal(|ui| {
-            let mut format = (self.s.format as usize).min(2);
-            if w::segmented_tips(ui, "format", &[("MP4", tr("tip_mp4")), ("MP3", tr("tip_mp3")), ("M4A", tr("tip_m4a"))], &mut format, 168.0).changed() {
-                self.s.format = format as u8;
+            ui.selectable_value(&mut self.s.original, false, tr("media_mode"));
+            ui.selectable_value(&mut self.s.original, true, tr("file_mode"));
+            if w::icon_button(ui, "file", tr("pick_torrent")).clicked() {
+                let paths = rfd::FileDialog::new().set_parent(frame).add_filter("BitTorrent", &["torrent"]).pick_files().unwrap_or_default();
+                self.add_dropped(paths);
             }
-            ui.add_enabled_ui(mp4, |ui| {
-                let mut quality = HEIGHTS.iter().position(|height| *height == self.s.height).unwrap_or(0);
-                let width = ui.available_width() - 3.0 * 52.0;
-                let cells = [("best", tr("tip_best")), ("4K", ""), ("1440p", ""), ("1080p", ""), ("720p", ""), ("480p", "")];
-                if w::segmented_tips(ui, "quality", &cells, &mut quality, width).changed() {
-                    self.s.height = HEIGHTS[quality];
-                }
-                w::chip(ui, &mut self.s.subs, "subs", &format!("{} — {}", tr("opt_subs"), tr("opt_subs_tip")));
-            });
-            w::chip(ui, &mut self.s.embed_info, "info", &format!("{} — {}", tr("opt_info"), tr("opt_info_tip")));
-            w::chip(ui, &mut self.s.playlist, "playlist", &format!("{} — {}", tr("opt_playlist"), tr("opt_playlist_tip")));
         });
+        let mp4 = self.s.format == 0;
+        if self.s.original {
+            ui.horizontal(|ui| {
+                ui.label("SHA-256");
+                ui.add(egui::TextEdit::singleline(&mut self.sha256).hint_text(tr("optional_checksum")).desired_width(f32::INFINITY));
+            });
+        } else {
+            ui.horizontal(|ui| {
+                let mut format = (self.s.format as usize).min(2);
+                if w::segmented_tips(ui, "format", &[("MP4", tr("tip_mp4")), ("MP3", tr("tip_mp3")), ("M4A", tr("tip_m4a"))], &mut format, 168.0).changed() {
+                    self.s.format = format as u8;
+                }
+                ui.add_enabled_ui(mp4, |ui| {
+                    let mut quality = HEIGHTS.iter().position(|height| *height == self.s.height).unwrap_or(0);
+                    let width = ui.available_width() - 3.0 * 52.0;
+                    let cells = [("best", tr("tip_best")), ("4K", ""), ("1440p", ""), ("1080p", ""), ("720p", ""), ("480p", "")];
+                    if w::segmented_tips(ui, "quality", &cells, &mut quality, width).changed() {
+                        self.s.height = HEIGHTS[quality];
+                    }
+                    w::chip(ui, &mut self.s.subs, "subs", &format!("{} — {}", tr("opt_subs"), tr("opt_subs_tip")));
+                });
+                w::chip(ui, &mut self.s.embed_info, "info", &format!("{} — {}", tr("opt_info"), tr("opt_info_tip")));
+                w::chip(ui, &mut self.s.playlist, "playlist", &format!("{} — {}", tr("opt_playlist"), tr("opt_playlist_tip")));
+            });
+
+            egui::CollapsingHeader::new(tr("media_options")).id_salt("media_options").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(tr("clip_seconds"));
+                    ui.add(egui::DragValue::new(&mut self.clip_start).range(0..=u32::MAX));
+                    ui.label("–");
+                    ui.add(egui::DragValue::new(&mut self.clip_end).range(0..=u32::MAX));
+                    ui.label(tr("clip_all"));
+                });
+                ui.add_enabled_ui(self.s.playlist, |ui| ui.horizontal(|ui| {
+                    ui.label(tr("playlist_items"));
+                    ui.add(egui::TextEdit::singleline(&mut self.playlist_items).hint_text("1,3-5").desired_width(120.0));
+                }));
+            });
+        }
 
         ui.horizontal(|ui| {
             let (field, hover) = ui.allocate_exact_size(vec2(ui.available_width() - 40.0, 32.0), Sense::hover());
@@ -252,6 +289,7 @@ impl App {
         if sources.is_empty() {
             return;
         }
+        if folder { return self.scan_folders(sources, vec![target]); }
         let added = self.add_conversions(&sources, target);
         self.report_added(added, "need_convert_files");
     }
@@ -271,7 +309,15 @@ impl App {
                         acts.push(Act::ClearFinished);
                     }
                 });
-                ui.add_enabled_ui(self.queue.active(), |ui| {
+                if self.queue.items.iter().any(|i| i.state == State::Paused)
+                    && w::icon_button_sized(ui, "running", tr("resume_downloads"), 26.0).clicked() {
+                    acts.push(Act::ResumeDownloads);
+                }
+                if self.queue.items.iter().any(|i| i.work.class() == Class::Download && matches!(i.state, State::Waiting | State::Running) && !i.cancelling())
+                    && w::icon_button_sized(ui, "pause", tr("pause_downloads"), 26.0).clicked() {
+                    acts.push(Act::PauseDownloads);
+                }
+                ui.add_enabled_ui(self.has_pending_work(), |ui| {
                     if w::icon_button_sized(ui, "stopped", tr("cancel_all"), 26.0).clicked() {
                         acts.push(Act::CancelAll);
                     }
@@ -283,7 +329,7 @@ impl App {
                 ui.push_id(item.id, |ui| {
                     let (detail, color) = item_detail(item);
                     let (icon, icon_color, state_tip) = item_state(item);
-                    let buttons = if item.finished() { 2 } else { 1 };
+                    let buttons = if item.finished() || item.work.class() == Class::Download { 2 } else { 1 };
                     let (rect, response) = row(ui, (icon, icon_color), &item.title, (&detail, color), buttons);
                     if item.state == State::Running {
                         let bar = Rect::from_min_max(pos2(rect.left() + 40.0, rect.bottom() - 4.0), pos2(rect.right() - 12.0, rect.bottom() - 1.0));
@@ -291,13 +337,20 @@ impl App {
                         ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * item.progress, bar.height())), 2, theme::ACCENT);
                     }
                     if let (true, Some(file)) = (response.double_clicked(), &item.file) {
-                        open(&file.to_string_lossy());
+                        if matches!(&item.work, Work::Download { options, .. } if options.original) {
+                            reveal(file);
+                        } else {
+                            open(&file.to_string_lossy());
+                        }
                     }
                     response.tip(tr(state_tip));
                     row_buttons(ui, rect, |ui| match item.state {
                         State::Waiting | State::Running => {
                             if !item.cancelling() && w::icon_button_sized(ui, "cancel", tr("act_cancel"), 26.0).clicked() {
                                 acts.push(Act::Cancel(item.id));
+                            }
+                            if item.work.class() == Class::Download && !item.cancelling() && w::icon_button_sized(ui, "pause", tr("act_pause"), 26.0).clicked() {
+                                acts.push(Act::Pause(item.id));
                             }
                         }
                         State::Done => {
@@ -310,12 +363,18 @@ impl App {
                                 }
                             }
                         }
-                        State::Failed | State::Cancelled => {
+                        State::Failed | State::Cancelled | State::Paused => {
                             if w::icon_button_sized(ui, "cancel", tr("act_remove"), 26.0).clicked() {
                                 acts.push(Act::Remove(item.id));
                             }
-                            if w::icon_button_sized(ui, "retry", tr("act_retry"), 26.0).clicked() {
-                                acts.push(Act::Retry(item.id));
+                            // A row that asks about photos takes the answer where the others retry.
+                            let (icon, tip, act) = match (item.state, &item.note) {
+                                (State::Paused, _) => ("running", "act_resume", Act::Retry(item.id)),
+                                (_, Note::Photos) => ("image", "act_photos", Act::Photos(item.id)),
+                                _ => ("retry", "act_retry", Act::Retry(item.id)),
+                            };
+                            if w::icon_button_sized(ui, icon, tr(tip), 26.0).clicked() {
+                                acts.push(act);
                             }
                         }
                     });
@@ -324,11 +383,15 @@ impl App {
         });
         for act in acts {
             match act {
+                Act::Pause(id) => self.queue.pause(id),
                 Act::Cancel(id) => self.queue.cancel(id),
                 Act::Retry(id) => self.queue.retry(id),
+                Act::Photos(id) => self.queue.save_photos(id),
                 Act::Remove(id) => self.queue.remove(id),
                 Act::Reveal(file) => reveal(&file),
-                Act::CancelAll => self.queue.cancel_all(),
+                Act::PauseDownloads => self.queue.pause_downloads(),
+                Act::ResumeDownloads => self.queue.resume_downloads(),
+                Act::CancelAll => self.cancel_all(),
                 Act::ClearFinished => self.queue.clear_finished(),
             }
         }
@@ -352,13 +415,14 @@ impl App {
                 ui.push_id(index, |ui| {
                     let title = if entry.title.is_empty() { &entry.url } else { &entry.title };
                     let sub = format!("{}   {} {}   {}", entry.when, entry.format.to_uppercase(), entry.quality, entry.url);
-                    let icon = if entry.format == "mp4" { "film" } else { "music" };
+                    let icon = if entry.format == "file" { "file" } else if entry.format == "mp4" { "film" } else { "music" };
                     let (rect, response) = row(ui, (icon, MUTED), title, (&sub, MUTED), 3);
                     if response.double_clicked() {
                         // The file may have been moved or deleted since; then its folder opens.
-                        open_or(&entry.file, &entry.path);
+                        if entry.format == "file" { reveal(std::path::Path::new(&entry.file)); }
+                        else { open_or(&entry.file, &entry.path); }
                     }
-                    response.tip(tr("history_tip"));
+                    response.tip(tr(if entry.format == "file" { "act_open_folder" } else { "history_tip" }));
                     row_buttons(ui, rect, |ui| {
                         for (code, icon, tip) in [(2, "trash", "act_delete"), (1, "retry", "act_redo"), (0, "folder", "act_open_folder")] {
                             if w::icon_button_sized(ui, icon, tr(tip), 26.0).clicked() {
@@ -378,16 +442,22 @@ impl App {
             }
             1 => {
                 // Same link, the options chosen now.
-                let options = self.options();
+                if crate::transfer::redacted_url(&entry.url).is_some() { return self.set_notice(crate::Status::new("password_url"), crate::Tone::Bad); }
+                let mut options = self.options();
+                options.original = entry.format == "file";
+                options.sha256 = entry.sha256;
+                options.clip = entry.clip;
+                options.playlist_items = entry.playlist_items;
+                options.playlist = entry.playlist.unwrap_or(self.s.playlist);
+                if !options.playlist { options.playlist_items.clear(); }
                 let added = self.queue.add_all([Work::Download { url: entry.url, options }]);
                 self.tab = Tab::Download;
                 self.report_added(added, "already");
             }
             _ => {
-                self.history.remove(index);
-                if self.shot.is_none() {
-                    settings::store_history(&self.history);
-                }
+                self.edit_history(|items| {
+                    if let Some(index) = items.iter().position(|row| row == &entry) { items.remove(index); }
+                });
             }
         }
     }
@@ -401,6 +471,11 @@ impl App {
             if w::segmented_tips(ui, "parallel", &cells, &mut parallel, 180.0).changed() {
                 self.s.parallel = parallel as u8 + 1;
             }
+        });
+        ui.horizontal(|ui| {
+            ui.label(tr("speed_limit"));
+            ui.add(egui::DragValue::new(&mut self.s.rate_kib).range(0..=1_000_000).suffix(" KiB/s"));
+            ui.label(tr("unlimited_zero"));
         });
         ui.horizontal(|ui| {
             w::chip(ui, &mut self.s.gpu, "gpu", &format!("{} — {}", tr("set_gpu"), tr("set_gpu_tip")));

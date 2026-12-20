@@ -4,7 +4,10 @@
 # Uses its own APPDATA so the user's settings and history are untouched; the already cached
 # yt-dlp / ffmpeg are copied in to skip the 200 MB first-run download.
 # Usage:  pwsh packaging\ui_smoke.ps1 [-Exe dist\xdownload2.exe]
-param([string] $Exe = 'dist\xdownload2.exe')
+param([string] $Exe = 'dist\xdownload2.exe',
+      [string] $Url = 'https://www.youtube.com/watch?v=jNQXAC9IVRw',
+      [switch] $OriginalFile,
+      [string] $ExpectedSha256 = '')
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot)
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
@@ -15,12 +18,12 @@ $out = Join-Path $sandbox 'out'
 New-Item -ItemType Directory -Force $data, $out | Out-Null
 $cached = Join-Path $env:APPDATA 'Xdownload2\bin'
 if (Test-Path $cached) { Copy-Item $cached $data -Recurse }
-@{ download_dir = $out; format = 1; auto_paste = $false; last_update_day = (Get-Date -Format 'yyyy-MM-dd') } |
+@{ download_dir = $out; format = 1; original = [bool]$OriginalFile; auto_paste = $false; last_update_day = (Get-Date -Format 'yyyy-MM-dd') } |
     ConvertTo-Json | Set-Content (Join-Path $data 'settings.json') -Encoding utf8NoBOM
 
 $real = $env:APPDATA
 $env:APPDATA = $sandbox
-$process = Start-Process (Resolve-Path $Exe) -ArgumentList 'https://www.youtube.com/watch?v=jNQXAC9IVRw' -PassThru
+$process = Start-Process (Resolve-Path $Exe) -ArgumentList $Url -PassThru
 $env:APPDATA = $real
 
 # The accessibility tree appears a moment after the window, so the root is fetched anew for
@@ -77,6 +80,7 @@ try {
     if (-not (Test-Path $history)) { throw 'nothing was recorded in the history within 2 minutes' }
     $entry = (Get-Content $history -Raw | ConvertFrom-Json)[0]
     if (-not (Test-Path -LiteralPath $entry.file)) { throw "history points to a missing file: $($entry.file)" }
+    if ($ExpectedSha256 -and (Get-FileHash -LiteralPath $entry.file).Hash -ne $ExpectedSha256) { throw 'downloaded file hash differs' }
     Write-Host "downloaded: $($entry.title).$($entry.format) ($((Get-Item -LiteralPath $entry.file).Length) bytes)"
 
     # The finished item offers "open folder"; the queue header can clear it.
@@ -95,7 +99,10 @@ try {
 } finally {
     if (-not $process.HasExited) { $process.Kill() }
     Start-Sleep -Milliseconds 500
-    Remove-Item $sandbox -Recurse -Force -ErrorAction SilentlyContinue
+    $expected = Join-Path ([IO.Path]::GetFullPath($env:TEMP)) "xdownload2_ui_smoke_$PID"
+    if ((Resolve-Path -LiteralPath $sandbox).Path -eq $expected) {
+        Remove-Item -LiteralPath $sandbox -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 if ($failed) { throw $failed }
 Write-Host 'UI SMOKE PASSED'

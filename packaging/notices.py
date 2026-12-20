@@ -14,6 +14,7 @@ their full license texts are in each crate's source at https://crates.io.
 
 | Program | License | Source |
 |---|---|---|
+| aria2 | GPL-2.0-or-later | https://github.com/aria2/aria2 |
 | yt-dlp | Unlicense | https://github.com/yt-dlp/yt-dlp |
 | FFmpeg (BtbN win64 GPL build) | GPL-3.0-or-later | https://github.com/BtbN/FFmpeg-Builds, https://ffmpeg.org |
 

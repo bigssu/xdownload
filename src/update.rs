@@ -55,8 +55,16 @@ pub fn youtube_links(text: &str) -> Vec<String> {
 }
 
 /// Links from `clipboard` that are not yet among the lines of `existing`.
-pub fn new_links(clipboard: &str, existing: &str) -> Vec<String> {
-    youtube_links(clipboard).into_iter().filter(|link| !existing.lines().any(|line| line.trim() == link)).collect()
+pub fn new_links(clipboard: &str, existing: &str, file_mode: bool) -> Vec<String> {
+    let mut links = Vec::new();
+    if file_mode && clipboard.split_whitespace().all(|word| crate::transfer::link(word).is_some()) {
+        for word in clipboard.split_whitespace() {
+            if !links.iter().any(|link| link == word) { links.push(word.to_owned()); }
+        }
+    } else {
+        links = youtube_links(clipboard);
+    }
+    links.into_iter().filter(|link| crate::transfer::redacted_url(link).is_none() && !existing.lines().any(|line| line.trim() == link)).collect()
 }
 
 #[cfg(test)]
@@ -87,6 +95,6 @@ mod tests {
         let text = "look https://www.youtube.com/watch?v=abc and\nhttps://youtu.be/xyz https://youtu.be/xyz https://example.com/watch?v=1 youtube.com/nolink https://notyoutube.com/a https://music.youtube.com/watch?v=m";
         assert_eq!(youtube_links(text), ["https://www.youtube.com/watch?v=abc", "https://youtu.be/xyz", "https://music.youtube.com/watch?v=m"]);
         assert!(youtube_links("https://youtube.com").is_empty(), "the bare site is not a video");
-        assert_eq!(new_links(text, "  https://youtu.be/xyz \nother"), ["https://www.youtube.com/watch?v=abc", "https://music.youtube.com/watch?v=m"]);
+        assert_eq!(new_links(text, "  https://youtu.be/xyz \nother", false), ["https://www.youtube.com/watch?v=abc", "https://music.youtube.com/watch?v=m"]);
     }
 }

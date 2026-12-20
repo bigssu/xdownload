@@ -5,9 +5,11 @@
 //! own worker thread (see `queue`), reports through a channel and asks for a repaint.
 
 mod binaries;
+mod browser;
 mod converter;
 mod crashlog;
 mod downloader;
+mod transfer;
 mod i18n;
 mod proc;
 mod queue;
@@ -136,7 +138,13 @@ struct App {
     stored: Settings,
     tab: Tab,
     urls: String,
+    sha256: String,
+    clip_start: u32,
+    clip_end: u32,
+    playlist_items: String,
     history: Vec<Entry>,
+    session: Option<settings::Session>,
+    scans: Vec<std::thread::JoinHandle<Vec<Work>>>,
     queue: Queue,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -148,6 +156,7 @@ struct App {
     /// A newer app version on the portal.
     release: Option<update::Release>,
     focused: bool,
+    skip_first_paste: bool,
     /// Clipboard text already offered, so the same copy is pasted once.
     last_clipboard: String,
     /// The queue had work last frame.
@@ -178,8 +187,8 @@ impl App {
     fn fresh(s: Settings, shot: Option<PathBuf>, background: Receiver<Background>) -> Self {
         let (tx, rx) = mpsc::channel();
         let mut app = Self {
-            stored: s.clone(), s, tab: Tab::Download, urls: String::new(), history: Vec::new(), queue: Queue::default(), tx, rx, background,
-            notice: (Status::new("ready"), Tone::Normal), encoder: None, release: None, focused: false, last_clipboard: String::new(),
+            stored: s.clone(), s, tab: Tab::Download, urls: String::new(), sha256: String::new(), clip_start: 0, clip_end: 0, playlist_items: String::new(), history: Vec::new(), session: None, scans: Vec::new(), queue: Queue::default(), tx, rx, background,
+            notice: (Status::new("ready"), Tone::Normal), encoder: None, release: None, focused: false, skip_first_paste: false, last_clipboard: String::new(),
             active: false, downloaded: false, shot, frame_no: 0, startup: None,
         };
         if app.shot.is_some() {
@@ -198,6 +207,7 @@ impl App {
         self.encoder = Some(converter::Encoder::Nvenc);
         self.release = Some(update::Release { version: "2.1.0".into(), url: String::new() });
         self.history = (1..=4).map(|n| Entry {
+            task: None, playlist: None, clip: None, sha256: String::new(), playlist_items: String::new(),
             url: format!("https://youtu.be/sample{n}"),
             title: format!("Sample video title {n}"),
             file: String::new(),
@@ -209,12 +219,16 @@ impl App {
     }
 
     /// Links and files given on the command line (or dropped on the exe).
-    fn take_inputs(&mut self, inputs: Vec<String>) {
-        let (links, paths): (Vec<String>, Vec<String>) = inputs.into_iter().partition(|input| input.starts_with("http://") || input.starts_with("https://"));
+    fn take_inputs(&mut self, mut inputs: Vec<String>) {
+        let blocked = inputs.iter().any(|s| transfer::redacted_url(s).is_some());
+        inputs.retain(|s| transfer::redacted_url(s).is_none());
+        let (links, paths): (Vec<String>, Vec<String>) = inputs.into_iter().partition(|input| transfer::link(input).is_some());
         if !links.is_empty() {
             self.urls = links.join("\n");
+            self.skip_first_paste = true;
         }
         self.add_dropped(paths.into_iter().map(PathBuf::from).collect());
+        if blocked { self.set_notice(Status::new("password_url"), Tone::Bad); }
     }
 
     /// The start-up thread is still preparing, updating or probing the tools.
@@ -234,7 +248,9 @@ impl App {
     fn options(&self) -> downloader::Options {
         downloader::Options {
             format: self.format(), height: self.s.height, subs: self.s.subs, embed_info: self.s.embed_info,
-            playlist: self.s.playlist, out_dir: self.s.download_dir.clone(),
+            original: self.s.original, task: None, sha256: if self.s.original { self.sha256.trim().to_ascii_lowercase() } else { String::new() }, rate_kib: self.s.rate_kib,
+            clip: (self.clip_end > self.clip_start).then_some((self.clip_start, self.clip_end)),
+            playlist_items: if self.s.playlist { self.playlist_items.trim().into() } else { String::new() }, playlist: self.s.playlist, out_dir: self.s.download_dir.clone(), photos: false,
         }
     }
 
@@ -254,9 +270,34 @@ impl App {
         if urls.is_empty() {
             return self.set_notice(Status::new("need_url"), Tone::Bad);
         }
+        if urls.iter().any(|url| transfer::redacted_url(url).is_some()) {
+            return self.set_notice(Status::new("password_url"), Tone::Bad);
+        }
         let options = self.options();
-        let added = self.queue.add_all(urls.into_iter().map(|url| Work::Download { url, options: options.clone() }));
+        if !options.sha256.is_empty() && (urls.len() != 1 || options.sha256.len() != 64
+            || !options.sha256.bytes().all(|b| b.is_ascii_hexdigit()) || urls[0].starts_with("magnet:")) {
+            return self.set_notice(Status::new("invalid_sha"), Tone::Bad);
+        }
+        let mut works = Vec::new();
+        for url in urls {
+            let Some(file) = transfer::link(&url) else {
+                return self.set_notice(Status::new("invalid_link"), Tone::Bad);
+            };
+            let mut options = options.clone();
+            options.original |= file;
+            if !options.original {
+                if (self.clip_end != 0 || self.clip_start != 0) && options.clip.is_none() {
+                    return self.set_notice(Status::new("invalid_clip"), Tone::Bad);
+                }
+                if options.playlist && !downloader::valid_playlist_items(&options.playlist_items) {
+                    return self.set_notice(Status::new("invalid_items"), Tone::Bad);
+                }
+            }
+            works.push(Work::Download { url, options });
+        }
+        let added = self.queue.add_all(works);
         self.urls.clear();
+        self.sha256.clear();
         self.report_added(added, "already");
     }
 
@@ -274,14 +315,65 @@ impl App {
         self.queue.add_all(files.into_iter().map(|source| Work::Convert { source, target }))
     }
 
+    fn scan_folders(&mut self, folders: Vec<PathBuf>, targets: Vec<converter::Target>) {
+        let recursive = self.s.subfolders;
+        self.scans.push(std::thread::spawn(move || {
+            let mut works = Vec::new();
+            for target in targets {
+                works.extend(converter::collect_media_files(&folders, target, recursive).into_iter()
+                    .map(|source| Work::Convert { source, target }));
+            }
+            works
+        }));
+        self.set_notice(Status::new("scanning_folders"), Tone::Normal);
+    }
+
+    fn collect_scans(&mut self) {
+        let mut index = 0;
+        while index < self.scans.len() {
+            if self.scans[index].is_finished() {
+                match self.scans.swap_remove(index).join() {
+                    Ok(works) => {
+                        let added = self.queue.add_all(works);
+                        self.report_added(added, "need_convert_files");
+                    }
+                    Err(_) => self.set_notice(Status::new("scan_error"), Tone::Bad),
+                }
+            } else { index += 1; }
+        }
+    }
+
+    fn has_pending_work(&self) -> bool {
+        !self.scans.is_empty() || self.queue.items.iter().any(|item| !item.finished())
+    }
+
+    fn cancel_all(&mut self) {
+        // Scans only return paths. Dropping their handles prevents late results being queued.
+        if !self.scans.is_empty() {
+            self.scans.clear();
+            self.set_notice(Status::new("st_cancelled"), Tone::Normal);
+        }
+        self.queue.cancel_all();
+    }
+
     /// Dropped files go to the converter that fits them; folders are searched for both kinds.
     fn add_dropped(&mut self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
         }
         let (folders, files): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|path| path.is_dir());
-        let (mut videos, mut images) = (folders.clone(), folders);
+        let (mut videos, mut images) = (Vec::new(), Vec::new());
+        let mut torrents = Vec::new();
         for file in files {
+            if transfer::torrent_file(&file) {
+                if let Ok(path) = std::path::absolute(&file) {
+                    let mut options = self.options();
+                    options.original = true;
+                    options.sha256.clear();
+                    torrents.push(Work::Download { url: path.to_string_lossy().into_owned(), options });
+                }
+                continue;
+            }
             match converter::is_video_file(&file) {
                 Some(true) => videos.push(file),
                 Some(false) => images.push(file),
@@ -289,8 +381,10 @@ impl App {
             }
         }
         let added = self.add_conversions(&videos, self.video_target()) + self.add_conversions(&images, self.image_target());
-        self.tab = Tab::Convert;
+        self.tab = if torrents.is_empty() { Tab::Convert } else { Tab::Download };
+        let added = added + self.queue.add_all(torrents);
         self.report_added(added, "need_convert_files");
+        if !folders.is_empty() { self.scan_folders(folders, vec![self.video_target(), self.image_target()]); }
     }
 
     fn pick_sources(&self, frame: &eframe::Frame, target: converter::Target, folder: bool) -> Vec<PathBuf> {
@@ -313,11 +407,19 @@ impl App {
         if !gained || !self.s.auto_paste || self.shot.is_some() {
             return;
         }
-        let Ok(text) = arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text()) else { return };
+        let text = arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text()).unwrap_or_default();
+        self.offer_clipboard(text);
+    }
+
+    fn offer_clipboard(&mut self, text: String) {
+        if std::mem::take(&mut self.skip_first_paste) {
+            self.last_clipboard = text;
+            return;
+        }
         if text == self.last_clipboard {
             return;
         }
-        let links = update::new_links(&text, &self.urls);
+        let links = update::new_links(&text, &self.urls, self.s.original);
         self.last_clipboard = text;
         if links.is_empty() {
             return;
@@ -340,25 +442,52 @@ impl App {
             }
         }
         while let Ok(msg) = self.rx.try_recv() {
+            let id = msg.id;
             if let Applied::Downloaded(item, file, title) = self.queue.apply(msg) {
                 let entry = queue::history_entry(item, &file, title);
                 self.downloaded = true;
                 if let (Some(entry), None) = (entry, &self.shot) {
-                    // Another running window may have added entries since this one read the file.
-                    self.history = settings::load_history();
-                    settings::push_history(&mut self.history, entry);
-                    settings::store_history(&self.history);
+                    let journaled = entry.task.is_some();
+                    if !self.edit_history(|items| settings::push_history(items, entry)) && journaled {
+                        self.queue.apply(Msg { id, update: queue::Update::Finished(queue::Outcome::Paused(self.notice.0.text())) });
+                    }
                 }
             }
         }
     }
 
+    fn edit_history(&mut self, change: impl FnOnce(&mut Vec<Entry>)) -> bool {
+        if let (None, Some(dir)) = (&self.shot, settings::app_dir()) {
+            match settings::edit_history(&dir, change) {
+                Ok(items) => self.history = items,
+                Err(e) => {
+                    self.set_notice(Status::new("history_error").with("error", e), Tone::Bad);
+                    return false;
+                }
+            }
+        } else {
+            change(&mut self.history);
+        }
+        true
+    }
+
+    fn sync_downloads(&mut self, dir: &std::path::Path) -> std::io::Result<()> {
+        if self.session.is_none() {
+            let session = settings::Session::open(&dir.join("queues"), &mut self.queue)?;
+            if self.queue.count(queue::State::Done) > 0 { self.history = settings::load_history(); }
+            self.session = Some(session);
+        }
+        self.session.as_mut().unwrap().sync(&mut self.queue)
+    }
+
     /// Starts waiting items within the limits and notices when the queue runs dry.
-    fn schedule(&mut self, ctx: &egui::Context) {
+    fn schedule(&mut self, ctx: &egui::Context, downloads_saved: bool) {
         // Two videos at once only when a hardware encoder is known to work; until then (not
         // probed yet, or none found) conversions may land on the CPU, one at a time.
         let use_gpu = self.s.gpu && self.encoder.is_some_and(|encoder| encoder != converter::Encoder::Cpu);
-        for (id, work, job) in self.queue.start_next(Limits::new(self.s.parallel(), use_gpu)) {
+        let mut limits = Limits::new(self.s.parallel(), use_gpu);
+        if !downloads_saved { limits.download = 0; }
+        for (id, work, job) in self.queue.start_next(limits) {
             let (tx, ctx, use_gpu) = (self.tx.clone(), ctx.clone(), self.s.gpu);
             std::thread::spawn(move || {
                 queue::run(work, &job, use_gpu, &|update| {
@@ -367,7 +496,7 @@ impl App {
                 });
             });
         }
-        let active = self.queue.active();
+        let active = self.has_pending_work();
         if open_folder_now(self.active, active, self.downloaded, self.s.open_when_done) {
             open(&self.s.download_dir);
         }
@@ -441,6 +570,9 @@ impl App {
             .frame(egui::Frame::default().fill(BG).corner_radius(corners).inner_margin(egui::Margin::symmetric(18, 0)))
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
+                    if let Some(session) = self.session.as_ref().filter(|s| !s.recovery_warnings.is_empty()) {
+                        ui.colored_label(RED, tr("skipped_journal")).on_hover_text(session.recovery_warnings.join("\n"));
+                    }
                     let (status, tone) = &self.notice;
                     let color = match tone {
                         Tone::Normal => MUTED,
@@ -526,17 +658,27 @@ fn build_version() -> &'static String {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.drain();
+        self.collect_scans();
         // Closing the window must not leave yt-dlp / ffmpeg running.
         if ctx.input(|i| i.viewport().close_requested()) {
+            if self.shot.is_none() && (self.session.is_some() || self.queue.items.iter().any(|item|
+                !item.finished() && matches!(item.work, Work::Download { .. }))) {
+                if let Err(error) = settings::storage_dir().and_then(|dir| self.sync_downloads(&dir)) {
+                    ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                    self.set_notice(Status::new("session_error").with("error", error), Tone::Bad);
+                    return;
+                }
+            }
             self.queue.cancel_all_blocking();
             downloader::UPDATE_JOB.cancel();
+            return;
         }
         self.paste_on_focus(ctx);
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|file| file.path.clone()).collect());
         self.add_dropped(dropped);
         let (escape, enter) = ctx.input(|i| (i.key_pressed(Key::Escape), i.key_pressed(Key::Enter)));
-        if escape && self.queue.active() {
-            self.queue.cancel_all();
+        if escape {
+            self.cancel_all();
         }
         // Inside the link box Enter is a line break; anywhere else it starts the download.
         if enter && self.tab == Tab::Download && ctx.memory(|m| m.focused().is_none()) {
@@ -546,11 +688,22 @@ impl eframe::App for App {
         self.footer(ctx);
         self.content(ctx, frame);
         self.resize_grips(ctx);
+        if !self.scans.is_empty() { ctx.request_repaint_after(std::time::Duration::from_millis(100)); }
         if self.shot.is_none() {
-            self.schedule(ctx);
+            let saved = settings::storage_dir().and_then(|dir| self.sync_downloads(&dir));
+            if let Err(e) = &saved {
+                self.set_notice(Status::new("session_error").with("error", e), Tone::Bad);
+                ctx.request_repaint_after(std::time::Duration::from_secs(1));
+            }
+            self.schedule(ctx, saved.is_ok());
             if self.s != self.stored {
-                self.s.store();
-                self.stored = self.s.clone();
+                match settings::storage_dir().and_then(|dir| self.s.store(&dir, &self.stored)) {
+                    Ok(()) => self.stored = self.s.clone(),
+                    Err(e) => {
+                        self.set_notice(Status::new("settings_error").with("error", e), Tone::Bad);
+                        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+                    }
+                }
             }
         }
         self.screenshot_step(ctx);
@@ -564,10 +717,16 @@ impl eframe::App for App {
 fn main() -> eframe::Result<()> {
     crashlog::install();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == browser::ORIGIN) {
+        let _ = browser::receive();
+        return Ok(());
+    }
     let value = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
     let shot = value("--screenshot").map(PathBuf::from);
     // Screenshots start from defaults so they never depend on, or touch, the user's settings.
     let mut s = if shot.is_some() { Settings::default() } else { Settings::load() };
+    if args.iter().any(|a| a == "--original-file") { s.original = true; }
+    if args.iter().any(|a| a == "--media") { s.original = false; }
     let mut tab = Tab::Download;
     if shot.is_some() {
         s.language = u8::from(value("--lang").as_deref() == Some("en"));

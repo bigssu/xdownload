@@ -8,6 +8,7 @@ their full license texts are in each crate's source at https://crates.io.
 
 | Program | License | Source |
 |---|---|---|
+| aria2 | GPL-2.0-or-later | https://github.com/aria2/aria2 |
 | yt-dlp | Unlicense | https://github.com/yt-dlp/yt-dlp |
 | FFmpeg (BtbN win64 GPL build) | GPL-3.0-or-later | https://github.com/BtbN/FFmpeg-Builds, https://ffmpeg.org |
 
@@ -73,6 +74,7 @@ SHA-256 and runs them as separate programs. It does not include or link their co
 | epaint_default_fonts | 0.31.1 | (MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0 |
 | equivalent | 1.0.3 | Apache-2.0 OR MIT |
 | error-code | 3.4.0 | BSL-1.0 |
+| fastrand | 2.5.0 | Apache-2.0 OR MIT |
 | fdeflate | 0.3.7 | MIT OR Apache-2.0 |
 | flate2 | 1.1.11 | MIT OR Apache-2.0 |
 | flate2 | 1.1.11 | MIT OR Apache-2.0 (*) |
@@ -80,6 +82,8 @@ SHA-256 and runs them as separate programs. It does not include or link their co
 | form_urlencoded | 1.2.2 | MIT OR Apache-2.0 |
 | generic-array | 0.14.7 | MIT |
 | generic-array | 0.14.7 | MIT (*) |
+| getrandom | 0.4.3 | MIT OR Apache-2.0 |
+| getrandom | 0.4.3 | MIT OR Apache-2.0 (*) |
 | glow | 0.16.0 | MIT OR Apache-2.0 OR Zlib |
 | glutin | 0.32.3 | Apache-2.0 |
 | glutin | 0.32.3 | Apache-2.0 (*) |
@@ -160,6 +164,7 @@ SHA-256 and runs them as separate programs. It does not include or link their co
 | syn | 3.0.10 | MIT OR Apache-2.0 (*) |
 | synstructure | 0.14.0 | MIT |
 | synstructure | 0.14.0 | MIT (*) |
+| tempfile | 3.27.0 | MIT OR Apache-2.0 |
 | tinystr | 0.8.5 | Unicode-3.0 |
 | tracing | 0.1.44 | MIT |
 | tracing-core | 0.1.36 | MIT |
@@ -170,10 +175,12 @@ SHA-256 and runs them as separate programs. It does not include or link their co
 | ureq | 3.5.2 | MIT OR Apache-2.0 |
 | ureq-proto | 0.7.1 | MIT OR Apache-2.0 |
 | url | 2.5.8 | MIT OR Apache-2.0 |
+| url | 2.5.8 | MIT OR Apache-2.0 (*) |
 | utf8-zero | 0.8.1 | MIT OR Apache-2.0 |
 | utf8_iter | 1.1.0 | Apache-2.0 OR MIT |
 | utf8_iter | 1.1.0 | Apache-2.0 OR MIT (*) |
 | utf_types | 1.0.0 | Apache-2.0 OR MIT |
+| uuid | 1.29.3 | Apache-2.0 OR MIT |
 | web-time | 1.1.0 | MIT OR Apache-2.0 |
 | webbrowser | 1.2.7 | MIT OR Apache-2.0 |
 | webpki-root-certs | 1.0.12 | CDLA-Permissive-2.0 |

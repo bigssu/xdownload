@@ -139,6 +139,9 @@ pub fn collect_media_files(sources: &[PathBuf], target: Target, recursive: bool)
 }
 
 fn collect_folder(folder: &Path, target: Target, recursive: bool, files: &mut Vec<PathBuf>) {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    if !std::fs::symlink_metadata(folder).is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0) { return; }
     let Ok(entries) = std::fs::read_dir(folder) else { return };
     let mut children: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
     children.sort_by_key(|path| path.file_name().map(|name| name.to_string_lossy().to_lowercase()));
@@ -167,15 +170,14 @@ fn output_candidates(source: &Path, target: Target) -> impl Iterator<Item = Path
     std::iter::once(String::new()).chain((2..10000).map(|n| format!("-{n}"))).map(move |n| folder.with_file_name(format!("{base}{n}.{ext}")))
 }
 
-/// Takes the first free output name by creating the (empty) file. Creation fails when the
-/// file exists, so conversions running side by side — in this window or another — never
-/// share a name, and an existing file is never overwritten.
-fn reserve_output(source: &Path, target: Target) -> std::io::Result<PathBuf> {
+/// Publishes a finished conversion without replacing files from another window.
+fn publish_output(mut output: tempfile::TempPath, source: &Path, target: Target) -> std::io::Result<PathBuf> {
     for candidate in output_candidates(source, target) {
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
-            Ok(_) => return Ok(candidate),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
+        match output.persist_noclobber(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists ||
+                (error.error.kind() == std::io::ErrorKind::PermissionDenied && candidate.is_dir()) => output = error.path,
+            Err(error) => return Err(error.error),
         }
     }
     Err(std::io::Error::other(format!("no free output name for {}", source.display())))
@@ -257,7 +259,7 @@ pub fn build_args(source: &Path, dest: &Path, target: Target, encoder: Encoder) 
     match target {
         Target::Video { target: VideoTarget::Mp4, height, quality } => {
             // H.264 needs even dimensions; a height limit never enlarges.
-            let scale = if height == 0 { "scale=trunc(iw/2)*2:trunc(ih/2)*2".to_owned() } else { format!("scale=-2:min({height}\\,ih)") };
+            let scale = if height == 0 { "scale=trunc(iw/2)*2:trunc(ih/2)*2".to_owned() } else { format!("scale=-2:max(2\\,trunc(min({height}\\,ih)/2)*2)") };
             args.extend(strings(&["-map", "0:v:0", "-map", "0:a:0?", "-vf", &scale]));
             args.extend(encoder.video_args([20, 23, 28][quality.min(2) as usize]));
             args.extend(strings(&["-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart"]));
@@ -271,6 +273,13 @@ pub fn build_args(source: &Path, dest: &Path, target: Target, encoder: Encoder) 
         Target::Image(ImageTarget::Png) => args.extend(strings(&["-frames:v", "1", "-update", "1"])),
         Target::Image(ImageTarget::Webp) => args.extend(strings(&["-frames:v", "1", "-update", "1", "-c:v", "libwebp", "-q:v", "90"])),
     }
+    let muxer = match target {
+        Target::Image(ImageTarget::Webp) => "webp",
+        Target::Image(ImageTarget::Jpg) => { args.extend(strings(&["-c:v", "mjpeg"])); "image2" }
+        Target::Image(ImageTarget::Png) => { args.extend(strings(&["-c:v", "png"])); "image2" }
+        _ => target.extension(),
+    };
+    args.extend(strings(&["-f", muxer]));
     args.push(text(dest));
     args
 }
@@ -329,22 +338,19 @@ fn with_cpu_fallback(preferred: Encoder, job: &Job, mut encode: impl FnMut(Encod
 
 /// Converts one file. `encoder` only matters for MP4 output.
 pub fn convert(source: &Path, target: Target, ffmpeg: &str, encoder: Encoder, job: &Job, on_progress: &mut dyn FnMut(u8)) -> std::io::Result<Converted> {
-    let dest = reserve_output(source, target)?;
+    let parent = std::path::absolute(source)?.parent().unwrap().to_owned();
+    let temporary = tempfile::Builder::new().prefix(".xdownload-").suffix(".part").tempfile_in(parent)?.into_temp_path();
     let mp4 = matches!(target, Target::Video { target: VideoTarget::Mp4, .. });
     let result = with_cpu_fallback(if mp4 { encoder } else { Encoder::Cpu }, job, |encoder| {
         let mut progress = Progress { limit: target.cut_seconds().map(f64::from), ..Default::default() };
-        proc::run(ffmpeg, &build_args(source, &dest, target, encoder), job, |line| {
+        proc::run(ffmpeg, &build_args(source, &temporary, target, encoder), job, |line| {
             if let Some(percent) = progress.feed(line) {
                 on_progress(percent);
             }
         })
     });
-    // Anything but success (failure, cancel, ffmpeg that could not start) leaves the reserved
-    // or half-written file behind; it would look like a finished conversion.
-    if !matches!(result, Ok((0, _))) {
-        let _ = std::fs::remove_file(&dest);
-    }
     let (code, encoder) = result?;
+    let dest = if code == 0 { publish_output(temporary, source, target)? } else { PathBuf::new() };
     Ok(Converted { code, dest, encoder })
 }
 
@@ -431,6 +437,18 @@ mod tests {
     }
 
     #[test]
+    fn recursive_scan_skips_directory_junctions() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("original")).unwrap();
+        std::fs::write(root.path().join("original/photo.png"), b"").unwrap();
+        assert!(proc::command("cmd").args(["/d", "/c", "mklink", "/J", "alias", "original"])
+            .current_dir(root.path()).status().unwrap().success());
+        let files = collect_media_files(&[root.path().to_owned(), root.path().join("alias")], JPG, true);
+        std::fs::remove_dir(root.path().join("alias")).unwrap();
+        assert_eq!(files, [root.path().join("original/photo.png")]);
+    }
+
+    #[test]
     fn output_paths_are_unique_and_keep_originals() {
         let root = temp("outputs", &["clip.mp4", "clip_h264_1080p.mp4", "photo.jpeg", "photo.jpg", "movie.mkv"]);
         // The first name that does not exist yet.
@@ -444,8 +462,8 @@ mod tests {
         assert_eq!(name("photo.jpeg", JPG), "photo-2.jpg");
         assert_eq!(name("photo.jpeg", Target::Image(ImageTarget::Webp)), "photo.webp");
         // Reserving creates the file, so the next conversion with the same name moves on.
-        let first = reserve_output(&root.join("movie.mkv"), MP4).unwrap();
-        let second = reserve_output(&root.join("movie.mkv"), MP4).unwrap();
+        let first = publish_output(tempfile::NamedTempFile::new_in(&root).unwrap().into_temp_path(), &root.join("movie.mkv"), MP4).unwrap();
+        let second = publish_output(tempfile::NamedTempFile::new_in(&root).unwrap().into_temp_path(), &root.join("movie.mkv"), MP4).unwrap();
         assert_eq!(names(&[first.clone(), second]), ["movie.mp4", "movie-2.mp4"]);
         // A conversion that cannot even start gives its reserved name back.
         std::fs::remove_file(&first).unwrap();
@@ -458,7 +476,7 @@ mod tests {
     fn mp4_args_follow_height_quality_and_encoder() {
         let args = |height, quality, encoder| build_args(Path::new("in.mov"), Path::new("out.mp4"), Target::Video { target: VideoTarget::Mp4, height, quality }, encoder);
         let cpu = args(1080, 1, Encoder::Cpu);
-        assert_eq!((after(&cpu, "-c:v"), after(&cpu, "-crf"), after(&cpu, "-vf")), ("libx264", "23", "scale=-2:min(1080\\,ih)"));
+        assert_eq!((after(&cpu, "-c:v"), after(&cpu, "-crf"), after(&cpu, "-vf")), ("libx264", "23", "scale=-2:max(2\\,trunc(min(1080\\,ih)/2)*2)"));
         assert_eq!((after(&cpu, "-c:a"), after(&cpu, "-movflags"), after(&cpu, "-i"), after(&cpu, "-progress")), ("aac", "+faststart", "in.mov", "pipe:1"));
         assert!(cpu.contains(&"0:a:0?".to_owned()), "a video without audio still converts");
         assert_eq!(cpu.last().unwrap(), "out.mp4");

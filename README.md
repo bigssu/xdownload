@@ -1,11 +1,10 @@
 # Xdownload2
 
-유튜브 다운로드와 로컬 미디어 변환을 하는 **Windows 데스크톱 앱** (Rust 단일 exe, 설치 불필요).
+미디어·일반 파일 다운로드와 로컬 미디어 변환을 하는 **Windows 데스크톱 앱** (Rust 단일 exe, 설치 불필요).
 Python/wxPython 판 XDownloader v0.68 을 Rust 로 다시 만들고(1.0.0) 기능·성능을 넓혔다(2.0.0).
 Python 원본은 `main` 브랜치 이력에 있다.
 
-사용자가 자기 PC 에서 실행하므로 yt-dlp 가 **각자의 가정용 IP** 로 동작한다. 데이터센터 서버에서
-생기던 YouTube 봇 감지가 생기지 않는다.
+다운로드와 미디어 변환은 사용자의 PC에서 실행된다.
 
 - 쓰는 사람용 안내: [docs/USER_GUIDE_KO.md](docs/USER_GUIDE_KO.md)
 - 변경 내역: [CHANGELOG.md](CHANGELOG.md)
@@ -19,6 +18,18 @@ Python 원본은 `main` 브랜치 이력에 있다.
 - **속도**: 동시 다운로드, 그래픽카드 인코더(NVIDIA·Intel·AMD 자동, 실패 시 CPU), 이미지 동시 변환, 시작 시 도구 미리 준비.
 - **편의**: 복사한 링크 자동으로 넣기, 파일·폴더 끌어다 놓기, 기록(파일 열기·다시 받기), 한국어/영어, 새 버전 알림.
 
+## Ghost Downloader 3와 비교
+
+| 작업 | Ghost Downloader 3 | Xdownload2 2.1 |
+|---|---|---|
+| 미디어 | 사이트별 기능 팩, 자막·재생목록·구간 선택 | yt-dlp·FFmpeg로 MP4·MP3·M4A, 자막, 구간·목록 번호 선택, HLS·DASH |
+| 파일 전송 | 자체 HTTP 분할 엔진, FTP·BitTorrent·eD2k | aria2로 HTTP(S)·FTP 분할 전송 및 BitTorrent, 선택적 SHA-256 검증 |
+| 작업 관리 | 재개, 전송 중 연결 설정 변경, 외부 RPC | 작업별 일시정지·재개, 창별 대기열 복구, 속도 제한 |
+| 브라우저 | 페이지 내 미디어 탐지, 다운로드 인계 | Chrome·Edge 우클릭으로 링크 전달, 확장 버튼에서 현재 페이지의 미디어 선택 |
+| 실행 환경 | Windows·macOS·Linux·Android | Windows 단일 실행 파일, GPU 동영상·이미지 변환 |
+
+비교 기준은 [Ghost Downloader README](https://github.com/XiaoYouChR/Ghost-Downloader-3/blob/b466ee73adef1019c4e36d38ecfedd5b5122084a/README.md)와 [기능 팩](https://github.com/XiaoYouChR/Ghost-Downloader-3/tree/b466ee73adef1019c4e36d38ecfedd5b5122084a/features)이다. 분할 전송과 이어받기는 별도 프로세스로 실행하는 [aria2](https://aria2.github.io/manual/en/html/aria2c.html)에 맡긴다. Windows x64 도구는 원본 파일 작업을 처음 시작할 때 공식 릴리스에서 받아 고정된 SHA-256과 대조한다. [WinGet 검증값](https://github.com/microsoft/winget-pkgs/blob/master/manifests/a/aria2/aria2/1.37.0/aria2.aria2.installer.yaml)
+
 ## 구조
 
 | 파일 | 역할 |
@@ -26,6 +37,7 @@ Python 원본은 `main` 브랜치 이력에 있다.
 | `src/main.rs` | 진입점, `App`, 제목줄·아래 줄, 시작 준비 스레드, `--screenshot` |
 | `src/tabs.rs` | 다운로드 / 변환 / 기록 / 설정 화면과 작업 목록 |
 | `src/queue.rs` | 작업 큐(상태, 종류별 동시 실행 한도, 취소·재시도)와 작업 스레드 본체 |
+| `src/transfer.rs` | 원본 파일 전송, 작업별 임시 저장, 이름 충돌 처리 |
 | `src/downloader.rs` | yt-dlp 인자, 출력 줄 해석, 실패 시 업데이트 후 1회 재시도 |
 | `src/converter.rs` | ffmpeg 변환(대상 수집, 출력 경로, 인코더 선택, 진행률) |
 | `src/binaries.rs` | yt-dlp / ffmpeg 최초 다운로드, SHA256 검증, 캐시 |
@@ -52,7 +64,7 @@ Python 원본은 `main` 브랜치 이력에 있다.
 
 ## 개발
 
-Git Bash 에서는 `export PATH="$HOME/.cargo/bin:$PATH"` 가 필요하다.
+Windows 빌드에는 Rust 1.100 이상이 필요합니다. Git Bash 에서는 `export PATH="$HOME/.cargo/bin:$PATH"` 가 필요하다.
 
 ```bash
 cargo run                 # 실행
